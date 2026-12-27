@@ -5,9 +5,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pty
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -165,6 +167,48 @@ class InstallShTest(unittest.TestCase):
                     ["/bin/sh", "-c", instructions.splitlines()[0]], env=env, text=True
                 )
                 self.assertEqual(launched.strip(), f"codex-cli {VERSION}")
+
+    def test_interactive_install_opens_shell_that_finds_codex(self) -> None:
+        # Exercise the documented pipe-to-sh flow with a controlling terminal.
+        for interactive, on_path in ((True, False), (False, False), (True, True)):
+            with (
+                self.subTest(interactive=interactive, on_path=on_path),
+                tempfile.TemporaryDirectory() as temp_dir,
+            ):
+                root = Path(temp_dir)
+                archive, checksum, metadata = create_package_release(root)
+                user_shell = root / "user-shell"
+                write_executable(
+                    user_shell,
+                    "#!/bin/sh\n"
+                    'if [ -t 0 ]; then echo "shell-stdin=tty"; fi\n'
+                    'echo "shell-args=$*"\n'
+                    'echo "shell-codex=$(command -v codex)"\n'
+                    "exit 7\n",
+                )
+                result, _ = run_installer_in(
+                    root,
+                    VERSION,
+                    metadata_json=metadata,
+                    archive_path=archive,
+                    checksum_path=checksum,
+                    force_macos=True,
+                    install_dir_on_path=on_path,
+                    user_shell=user_shell,
+                    terminal_answers={"Start Codex now? [y/N] ": "n"},
+                    non_interactive=not interactive,
+                )
+
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual("Start Codex now?" in result.stdout, interactive)
+                if interactive and not on_path:
+                    self.assertIn("shell-stdin=tty", result.stdout)
+                    self.assertIn("shell-args=-l", result.stdout)
+                    self.assertIn(
+                        f"shell-codex={root / 'install-bin' / 'codex'}", result.stdout
+                    )
+                else:
+                    self.assertNotIn("shell-codex=", result.stdout)
 
     def test_noninteractive_install_detects_npm_by_shebang(self) -> None:
         for launcher, is_npm in (
@@ -1111,6 +1155,9 @@ def run_installer_in(
     daemon_only: bool = False,
     manual_update: bool = False,
     install_dir_on_path: bool = False,
+    user_shell: Path | None = None,
+    terminal_answers: dict[str, str] | None = None,
+    non_interactive: bool = True,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     bin_dir = root / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -1271,7 +1318,7 @@ def run_installer_in(
             "CODEX_TEST_REQUEST_LOG": str(request_log),
             "HOME": str(home),
             "PATH": path,
-            "SHELL": "/bin/sh",
+            "SHELL": str(user_shell or "/bin/sh"),
         }
     )
     env["CODEX_INSTALL_IF_CURRENT"] = "1" if manual_update else "0"
@@ -1290,19 +1337,60 @@ def run_installer_in(
         env["CODEX_INSTALLER_USE_RELEASES_OPENAI_COM"] = (
             "TRUE" if use_mirror else "false"
         )
-    result = subprocess.run(
-        ["/bin/sh", str(installer_path)],
-        capture_output=True,
-        check=False,
-        env=env,
-        text=True,
-    )
+    if terminal_answers is None:
+        result = subprocess.run(
+            ["/bin/sh", str(installer_path)],
+            capture_output=True,
+            check=False,
+            env=env,
+            text=True,
+        )
+    else:
+        env["CODEX_NON_INTERACTIVE"] = "1" if non_interactive else "0"
+        result = run_piped_in_terminal(installer_path, env, terminal_answers)
     requests = (
         request_log.read_text(encoding="utf-8").splitlines()
         if request_log.exists()
         else []
     )
     return result, requests
+
+
+def run_piped_in_terminal(
+    script: Path, env: dict[str, str], answers: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    args = ["/bin/sh", "-c", 'cat "$1" | /bin/sh', "sh", str(script)]
+    pid, terminal = pty.fork()
+    if pid == 0:
+        try:
+            os.execve(args[0], args, env)
+        finally:
+            os._exit(127)
+
+    output = b""
+    pending = dict(answers)
+    try:
+        while True:
+            ready, _, _ = select.select([terminal], [], [], 30)
+            if not ready:
+                os.killpg(pid, signal.SIGKILL)
+                raise AssertionError(f"installer timed out: {output.decode()}")
+            try:
+                chunk = os.read(terminal, 4096)
+            except OSError:  # Linux reports EIO once the terminal closes.
+                break
+            if not chunk:
+                break
+            output += chunk
+            for prompt in list(pending):
+                if prompt.encode() in output:
+                    os.write(terminal, f"{pending.pop(prompt)}\n".encode())
+    finally:
+        os.close(terminal)
+        _, status = os.waitpid(pid, 0)
+    return subprocess.CompletedProcess(
+        args, os.waitstatus_to_exitcode(status), output.decode(), ""
+    )
 
 
 def process_start_time() -> str:

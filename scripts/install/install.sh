@@ -97,7 +97,7 @@ Usage: install.sh [--release VERSION]
 
 Environment:
   CODEX_RELEASE          Version to install; overridden by --release.
-  CODEX_NON_INTERACTIVE  Set to 1, true, or yes to skip prompts.
+  CODEX_NON_INTERACTIVE  Set to 1, true, or yes to skip prompts and the refreshed shell.
   CODEX_INSTALLER_USE_RELEASES_OPENAI_COM
                          Set to 0, false, or no to use GitHub Releases.
 EOF
@@ -1082,19 +1082,50 @@ print_launch_instructions() {
   esac
 }
 
+run_on_terminal() {
+  if [ -t 0 ]; then
+    "$@"
+  elif [ "$os" = "darwin" ]; then
+    # macOS can't poll /dev/tty for keyboard events. Open the controlling device directly.
+    launch_tty="$(ps -p "$$" -o tty= | awk '{print $1}')"
+    "$@" <"/dev/$launch_tty"
+  else
+    "$@" </dev/tty
+  fi
+}
+
 maybe_launch_codex_now() {
   if prompt_yes_no "Start Codex now?"; then
     step "Launching Codex"
-    if [ -t 0 ]; then
-      "$BIN_PATH"
-    elif [ "$os" = "darwin" ]; then
-      # macOS can't poll /dev/tty for keyboard events. Open the controlling device directly.
-      launch_tty="$(ps -p "$$" -o tty= | awk '{print $1}')"
-      "$BIN_PATH" <"/dev/$launch_tty"
-    else
-      "$BIN_PATH" </dev/tty
-    fi
+    run_on_terminal "$BIN_PATH"
   fi
+}
+
+# The installer is a child process, so it cannot change PATH in the shell that
+# started it. Continue in a refreshed shell so codex works in this terminal.
+open_refreshed_shell() {
+  case "$NON_INTERACTIVE" in
+    1 | [Tt][Rr][Uu][Ee] | [Yy][Ee][Ss]) return ;;
+  esac
+  if [ "$path_action" = "already" ] || [ ! -t 1 ] || [ ! -t 2 ] ||
+    [ ! -x "${SHELL:-}" ] || ! ( : </dev/tty ) 2>/dev/null; then
+    return
+  fi
+
+  # The shell can stay open indefinitely, so clean up before starting it.
+  cleanup
+  tmp_dir=""
+  # Also covers shells that do not read the profile chosen by pick_profile.
+  PATH="$BIN_DIR:$PATH"
+  export PATH
+  step "Refreshed this terminal in a new shell. Run: codex"
+  # Match how terminals start shells, so the updated profile is loaded.
+  shell_flag="-i"
+  if [ "$os" = "darwin" ]; then
+    shell_flag="-l"
+  fi
+  # The status of the user's last command is not an installer failure.
+  run_on_terminal "$SHELL" "$shell_flag" || true
 }
 
 detect_conflicting_install() {
@@ -1511,4 +1542,7 @@ handle_conflicting_install
 print_launch_instructions
 
 printf 'Codex CLI %s installed successfully.\n' "$resolved_version"
-maybe_launch_codex_now
+launch_status=0
+maybe_launch_codex_now || launch_status=$?
+open_refreshed_shell
+exit "$launch_status"
